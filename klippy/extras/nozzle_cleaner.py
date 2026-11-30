@@ -64,9 +64,9 @@ class NozzleCleaner:
             except:
                 pass
 
-    cmd_CLEAN_NOZZLE_help = ("Clean the nozzle. RECORD_TEMP / RECORD_TEMP1 = "
-                             "<print temp> store <print temp> - 20 as the "
-                             "per-nozzle cleaning temperature")
+    cmd_CLEAN_NOZZLE_help = ("Clean the nozzle. RECORD_TEMP=<print temp> stores "
+                             "<print temp> - 20 as the cleaning temperature of "
+                             "the nozzle being cleaned")
     def cmd_CLEAN_NOZZLE(self, gcmd):
         try:
             self.apply_offset()
@@ -82,11 +82,6 @@ class NozzleCleaner:
                 self.gcode.run_script_from_command(
                     'SAVE_VARIABLE VARIABLE=%s VALUE=%d'
                     % (var, int(print_temp - self.temp_offset)))
-            print_temp1 = gcmd.get_float('RECORD_TEMP1', None)
-            if print_temp1 is not None and print_temp1 > self.temp_offset:
-                self.gcode.run_script_from_command(
-                    'SAVE_VARIABLE VARIABLE=nozzle1_temp VALUE=%d'
-                    % int(print_temp1 - self.temp_offset))
 
             extruder_index = []
             if target_extruder is not None:
