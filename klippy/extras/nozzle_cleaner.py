@@ -6,6 +6,9 @@
 
 import logging
 
+DEFAULT_CLEAN_TEMP = 180
+CLEAN_TEMP_OFFSET = 20
+
 class NozzleCleaner:
     def __init__(self, config):
         self.printer = config.get_printer()
@@ -30,11 +33,6 @@ class NozzleCleaner:
         self.retract_z_height = config.getfloat('retract_z_height', 20.0)
         self.move_speed = config.getfloat('move_speed', 6000.0)
         self.clean_speed = config.getfloat('clean_speed', 4000.0)
-        # Fallback cleaning temperature, used until a print has recorded one.
-        # Kept as a config option so it stays overridable per machine.
-        self.hotend_temp = config.getfloat('hotend_temp', 180.0)
-        # Cleaning temperature is the left nozzle print temperature minus this.
-        self.temp_offset = config.getfloat('temp_offset', 20.0)
         self.nozzle_loops = config.getint('nozzle_loops', 2)
         self.nozzle_loop_x = config.getint('nozzle_loop_x', 20)
         self.nozzle_loop_y = config.getint('nozzle_loop_y', 30)
@@ -45,6 +43,8 @@ class NozzleCleaner:
         self.y_step = (self.run_y_max - self.run_y_min) / self.nozzle_loop_x
         self.printer.add_object('nozzle_cleaner', self)
         self.gcode.register_command('CLEAN_NOZZLE', self.cmd_CLEAN_NOZZLE, desc=self.cmd_CLEAN_NOZZLE_help)
+        self.gcode.register_command('SAVE_PRINT_TEMP', self.cmd_SAVE_PRINT_TEMP,
+                                    desc=self.cmd_SAVE_PRINT_TEMP_help)
 
     def handle_connect(self):
         self.toolhead = self.printer.lookup_object('toolhead')
@@ -64,24 +64,13 @@ class NozzleCleaner:
             except:
                 pass
 
-    cmd_CLEAN_NOZZLE_help = ("Clean the nozzle. RECORD_TEMP=<print temp> stores "
-                             "<print temp> - 20 as the cleaning temperature of "
-                             "the nozzle being cleaned")
+    cmd_CLEAN_NOZZLE_help = ("Clean the nozzle with the stored cleaning "
+                             "temperature of each nozzle")
     def cmd_CLEAN_NOZZLE(self, gcmd):
         try:
             self.apply_offset()
 
             target_extruder = gcmd.get('EXTRUDER', None)
-
-            # Each nozzle keeps its own cleaning temperature
-            # (last print temperature - temp_offset).
-            print_temp = gcmd.get_float('RECORD_TEMP', None)
-            if print_temp is not None and print_temp > self.temp_offset:
-                var = ('nozzle1_temp' if target_extruder == 'extruder1'
-                       else 'nozzle_temp')
-                self.gcode.run_script_from_command(
-                    'SAVE_VARIABLE VARIABLE=%s VALUE=%d'
-                    % (var, int(print_temp - self.temp_offset)))
 
             extruder_index = []
             if target_extruder is not None:
@@ -138,19 +127,35 @@ class NozzleCleaner:
             self.run_y_min = self.clean_y_min + save_variables['camera_y_offset_val']
             self.run_y_max = self.clean_y_max + save_variables['camera_y_offset_val']
 
-    TEMP_VARS = {'extruder': 'nozzle_temp', 'extruder1': 'nozzle1_temp'}
+    TEMP_VARS = {'extruder': 'nozzle1_clean_temp',
+                 'extruder1': 'nozzle2_clean_temp'}
+
+    cmd_SAVE_PRINT_TEMP_help = ("Store the cleaning temperature of each nozzle"
+                                " as print temperature - %d" % CLEAN_TEMP_OFFSET)
+    def cmd_SAVE_PRINT_TEMP(self, gcmd):
+        for name, param in (('extruder', 'EXTRUDER'),
+                            ('extruder1', 'EXTRUDER1')):
+            print_temp = gcmd.get_float(param, 0.)
+            if print_temp <= CLEAN_TEMP_OFFSET:
+                continue
+            clean_temp = int(print_temp - CLEAN_TEMP_OFFSET)
+            var = self.TEMP_VARS[name]
+            self.gcode.run_script_from_command(
+                'SAVE_VARIABLE VARIABLE=%s VALUE=%d' % (var, clean_temp))
+            gcmd.respond_info(
+                "Cleaning temperature for %s: %d" % (name, clean_temp))
 
     def get_clean_temp(self, extruder_name='extruder'):
-        # Per-nozzle value recorded from the last print (print temp - offset).
-        # Fall back to the config default when this nozzle has no record yet.
-        var = self.TEMP_VARS.get(extruder_name, 'nozzle_temp')
+        # Last print temperature of that nozzle minus the cleaning offset;
+        # falls back to the built-in default when nothing was recorded yet.
+        var = self.TEMP_VARS.get(extruder_name, 'nozzle1_clean_temp')
         try:
             save_variables = self.printer.lookup_object('save_variables').allVariables
             if var in save_variables:
                 return max(0, int(save_variables[var]))
         except Exception:
             logging.exception("nozzle_cleaner: unable to read saved %s", var)
-        return max(0, int(self.hotend_temp))
+        return DEFAULT_CLEAN_TEMP
 
     def _ensure_homed(self):
         curtime = self.printer.get_reactor().monotonic()
