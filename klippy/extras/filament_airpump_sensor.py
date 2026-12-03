@@ -62,6 +62,11 @@ class AirPump_Helper(filament_switch_sensor.RunoutHelper):
         super().__init__(config)
         self.airpump = AirPump(config, self._timeout_event_handler)
         self.retry_count = 0
+        # Air pump retry settings:
+        #   retry_interval - seconds to wait between two blow attempts
+        #   max_retry      - extra attempts after the first blow (0 = no retry)
+        self.retry_interval = config.getfloat('retry_interval', 30., minval=0.)
+        self.max_retry = config.getint('max_retry', 2, minval=0)
 
     def set_airpump_state(self, power, eventtime=None):
         if eventtime is None:
@@ -85,8 +90,8 @@ class AirPump_Helper(filament_switch_sensor.RunoutHelper):
     def _timeout_event_handler(self, eventtime):
         self.retry_count += 1
         self.set_airpump_state(0, eventtime)
-        if self.retry_count < 3:
-            target_time = eventtime + 30
+        if self.retry_count <= self.max_retry:
+            target_time = eventtime + self.retry_interval
             def retry_action(eventtime):
                 self._runout_event_handler(eventtime)
                 return self.reactor.NEVER
