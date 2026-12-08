@@ -196,7 +196,13 @@ class Ktamv:
         self.search_step = config.getfloat('search_step', 5.0, above=0.5)
         self.search_radius_x = config.getfloat('search_radius_x', 15.0, above=1.0)
         self.search_radius_y = config.getfloat('search_radius_y', 15.0, above=1.0)
+        self.t1_search_radius = config.getfloat('t1_search_radius', 10.0, minval=0.)
         self.adjusted_gain = self.gain
+        self._t1_search_points = None
+        self._t1_search_index = 0
+        self._t1_search_center = None
+        self._t1_search_used = False
+        self._t1_centering_active = False
 
         self.pm = None
         self.reactor = None
@@ -283,6 +289,14 @@ class Ktamv:
                 self._process_auto_camera_center({"position": None})
             elif self.current_state == CalibrationState.CAMERA_CALIBRATION:
                 self._process_calibration_position({"position": None})
+            elif (self.current_state == CalibrationState.NOZZLE_CALIBRATION
+                  and self._in_t1_step()):
+                if self._t1_search_points is not None:
+                    self._t1_search_next()
+                elif not self._t1_search_used:
+                    self._start_t1_search()
+                else:
+                    self._retry_camera_calibration(error_msg)
             else:
                 self._retry_camera_calibration(error_msg)
             return
@@ -457,7 +471,15 @@ class Ktamv:
     def _process_nozzle_calibration_position(self, result):
         position_data = result.get("position")
         if position_data is None:
+            self._t1_search_points = None
             self._handle_nozzle_not_found()
+            return
+        if self._t1_centering_active:
+            self._t1_center_step(position_data)
+            return
+        if self._t1_search_points is not None:
+            self._t1_search_points = None
+            self._start_t1_centering(position_data)
             return
         current_xy = self.pm.get_gcode_position()[:2]
         self._calibrate_nozzle_offset(position_data, current_xy)
@@ -723,6 +745,9 @@ class Ktamv:
         gcmd.respond_info("Starting nozzle calibration")
         self.calibration_retries = 0
         self._ignore_saved_center_offset = False
+        self._t1_search_points = None
+        self._t1_search_used = False
+        self._t1_centering_active = False
         self._xy_offset_progress_active = True
         self._report_xy_offset_progress(
             'begin', step=0, total=5, phase='preparing')
@@ -820,6 +845,8 @@ class Ktamv:
             gcmd.error(f"Failed to save offset: {str(e)}")
         
     def cmd_KTAMV_CLEAR_STATUS(self, gcmd):
+        self._t1_search_points = None
+        self._t1_centering_active = False
         self.calibration_status = {
             'current_step': '',
             'step_description': '',
@@ -1073,11 +1100,68 @@ class Ktamv:
 
             self.current_state = CalibrationState.NOZZLE_CALIBRATION
             self.operation_retries = 0
+            self._t1_search_points = None
+            self._t1_centering_active = False
             self.gcmd = gcmd
             self._call_remote_method("get_nozzle_position")
 
         except Exception as e:
             self._handle_operation_failure(f"Nozzle calibration failed: {str(e)}")
+
+    def _in_t1_step(self):
+        state = getattr(self, 'calibration_state', None) or {}
+        return state.get('step') in (
+            CalibrationStep.START_T1_NOZZLE_CALIBRATION,
+            CalibrationStep.WAIT_T1_NOZZLE_CALIBRATION)
+
+    def _start_t1_search(self):
+        if self._t1_search_points is not None or self._t1_search_used:
+            return
+        self._t1_search_used = True
+        self._t1_search_center = self.pm.get_gcode_position()[:2]
+        points = self._generate_search_pattern(
+            self.search_step, self.t1_search_radius, self.t1_search_radius)
+        self._t1_search_points = [p for p in points if p != (0.0, 0.0)]
+        self._t1_search_index = 0
+        self.gcmd.respond_info(
+            "Nozzle not found at expected T1 position, searching...")
+        self._t1_search_next()
+
+    def _t1_search_next(self):
+        if self._t1_search_points is None:
+            return
+        if self._t1_search_index >= len(self._t1_search_points):
+            self._t1_search_points = None
+            self._retry_camera_calibration(
+                "Nozzle not found within T1 search area")
+            return
+        dx, dy = self._t1_search_points[self._t1_search_index]
+        self._t1_search_index += 1
+        self.gcmd.respond_info(
+            f"Searching T1 {self._t1_search_index}/{len(self._t1_search_points)}"
+            f" offset X{dx:.1f} Y{dy:.1f}")
+        self._with_slow_speed(lambda: self.pm.moveAbsolute(
+            X=self._t1_search_center[0] + dx,
+            Y=self._t1_search_center[1] + dy))
+        self._schedule_detect()
+
+    def _start_t1_centering(self, uv):
+        self._t1_centering_active = True
+        self._t1_prev_dx_pixel = None
+        self._t1_prev_dy_pixel = None
+        self._t1_center_retries = 0
+        self._t1_center_step(uv)
+
+    def _t1_center_step(self, uv):
+        self._do_centering_step(
+            uv, '_calib_mpp_x', '_calib_mpp_y',
+            '_t1_prev_dx_pixel', '_t1_prev_dy_pixel',
+            10, '_t1_center_retries', self._t1_centered)
+
+    def _t1_centered(self, uv):
+        self._t1_centering_active = False
+        current_xy = self.pm.get_gcode_position()[:2]
+        self._calibrate_nozzle_offset(uv, current_xy)
 
     def _calibrate_nozzle_offset(self, nozzle_uv, nozzle_xy):
         try:
@@ -1243,6 +1327,8 @@ class Ktamv:
         self.gcode.run_script_from_command(f"T{tool_index}")
 
     def _handle_operation_failure(self, error_msg):
+        self._t1_search_points = None
+        self._t1_centering_active = False
         self._report_xy_offset_error('failed')
         self._cleanup_operation()
         self._ignore_saved_center_offset = False
