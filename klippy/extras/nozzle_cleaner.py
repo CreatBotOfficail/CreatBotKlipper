@@ -27,6 +27,8 @@ class NozzleCleaner:
         yconfig = config.getsection('stepper_y')
         self._x_range = (xconfig.getfloat('position_min'), xconfig.getfloat('position_max'))
         self._y_range = (yconfig.getfloat('position_min'), yconfig.getfloat('position_max'))
+        self._adj_x = self._x_range
+        self._adj_y = self._y_range
 
         self.clean_z_height = config.getfloat('clean_z_height', 2.0)
         self.clean_retract = config.getfloat('clean_retract', 10.0)
@@ -162,13 +164,18 @@ class NozzleCleaner:
         kin_status = self.toolhead.get_status(curtime)
         if self.toolhead.extruder.get_name() != 'extruder':
             self.gcode.run_script_from_command('T0 CHECKFILA False')
+        self._clamp_run_area()
         if ('x' not in kin_status['reliable_axes']):
             self.gcode.run_script_from_command('G28 X')
         if ('y' not in kin_status['reliable_axes']):
             self.gcode.run_script_from_command('G28 Y')
         if ('z' not in kin_status['reliable_axes']):
+            self._clamp_run_area()
+            off_x, off_y = self._active_offset()
             safe_z_home = self.printer.lookup_object('safe_z_home')
-            self.toolhead.manual_move([self.run_x_min, self.run_y_min+100], self.move_speed)
+            self.toolhead.manual_move(
+                [self.run_x_min + off_x, self.run_y_min + off_y + 100],
+                self.move_speed)
             g28_gcmd = self.gcode.create_gcode_command("G28", "G28", {'Z': '0'})
             safe_z_home.prev_G28(g28_gcmd)
 
@@ -179,12 +186,41 @@ class NozzleCleaner:
             for i, temp in temps.items():
                 self.gcode.run_script_from_command(f' M109 T{i} S{temp}')
 
+    def _active_offset(self):
+        gcm = self.printer.lookup_object('gcode_move', None)
+        if gcm is None:
+            return 0., 0.
+        origin = gcm.get_status(
+            self.printer.get_reactor().monotonic())['homing_origin']
+        return origin.x, origin.y
+
+    def _clamp_run_area(self):
+        # G-code position + tool offset = carriage position, so limit the
+        # G-code range by the active tool offset, not the raw axis range.
+        off_x, off_y = self._active_offset()
+        self._adj_x = (self._x_range[0] - off_x,
+                       self._x_range[1] - off_x)
+        self._adj_y = (self._y_range[0] - off_y,
+                       self._y_range[1] - off_y)
+        self.run_x_min = max(self._adj_x[0], min(self.run_x_min, self._adj_x[1]))
+        self.run_x_max = max(self._adj_x[0], min(self.run_x_max, self._adj_x[1]))
+        self.run_y_min = max(self._adj_y[0], min(self.run_y_min, self._adj_y[1]))
+        self.run_y_max = max(self._adj_y[0], min(self.run_y_max, self._adj_y[1]))
+        if self.run_x_min > self.run_x_max:
+            self.run_x_min = self.run_x_max
+        if self.run_y_min > self.run_y_max:
+            self.run_y_min = self.run_y_max
+        self.x_step = (self.run_x_max - self.run_x_min) / self.nozzle_loop_y
+        self.y_step = (self.run_y_max - self.run_y_min) / self.nozzle_loop_x
+        return off_x, off_y
+
     def _check_move_position(self, x, y):
-        x = max(self._x_range[0], min(x, self._x_range[1]))
-        y = max(self._y_range[0], min(y, self._y_range[1]))
+        x = max(self._adj_x[0], min(x, self._adj_x[1]))
+        y = max(self._adj_y[0], min(y, self._adj_y[1]))
         return x, y
 
     def _move_to_clean_position(self):
+        self._clamp_run_area()
         x_coord, y_coord = self._check_move_position(self.run_x_min, self.run_y_max)
         script = f'G90\n'
         script += f'G0 Z{self.retract_z_height} F{self.move_speed}\n'
@@ -194,6 +230,7 @@ class NozzleCleaner:
         self.toolhead.wait_moves()
 
     def _clean_nozzle(self):
+        self._clamp_run_area()
         gcode_commands = []
         for i in range(self.nozzle_loops):
             current_y = self.run_y_max

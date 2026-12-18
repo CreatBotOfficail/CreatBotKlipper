@@ -960,8 +960,14 @@ class Ktamv:
         except Exception as e:
             state['error'] = str(e)
             self.current_state = CalibrationState.IDLE
+            self.calibration_status = {
+                'current_step': 'ERROR',
+                'step_description': str(e),
+                'status': 'error',
+                'progress': 0
+            }
             self._report_xy_offset_error('failed')
-            raise self.gcode.error(f"Nozzle calibration failed: {str(e)}")
+            self.gcode.respond_raw(f'!! Nozzle calibration failed: {str(e)}')
 
     def _start_camera_calibration(self, gcmd):
         try:
