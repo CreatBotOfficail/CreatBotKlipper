@@ -274,6 +274,12 @@ class Ktamv:
 
         except Exception as e:
             logging.error(f"Error handling webhook result: {str(e)}")
+            if self.current_state != CalibrationState.IDLE:
+                try:
+                    self._handle_operation_failure(
+                        f"Webhook handling failed: {str(e)}")
+                except Exception:
+                    pass
 
     def _handle_nozzle_position_result(self, result):
         if result.get("status") == "error":
@@ -354,9 +360,12 @@ class Ktamv:
 
     def _do_scale_move(self, target_phase):
         self._calc_scale_direction()
+        self._scale_axis = 0 if self._auto_scale_dx != 0 else 1
+        self._scale_first_done = False
+        self._scale_reversed = False
         setattr(self, target_phase, 'scaling')
         self.gcmd.respond_info(
-            f"Centering: scale move X{self._auto_scale_dx:.1f} Y{self._auto_scale_dy:.1f}")
+            f"Scale move ({self._auto_scale_dx:.2f}, {self._auto_scale_dy:.2f})")
         self._with_slow_speed(
             lambda: self.pm.moveRelative(
                 X=self._auto_scale_dx, Y=self._auto_scale_dy))
@@ -376,20 +385,120 @@ class Ktamv:
             self._calib_phase = 'searching'
             self._search_next_calibration_point()
 
-    def _calib_scaling(self, position_data):
-        if position_data is None:
-            self._handle_operation_failure("Nozzle lost after scaling move")
-            return
-        mpp = self._calc_signed_mpp(position_data)
-        if mpp is None:
-            self._handle_operation_failure("Pixel displacement too small for scale")
-            return
-        self._calib_mpp_x, self._calib_mpp_y = mpp
-        self._calib_center_retries = 0
-        self._calib_phase = 'centering'
+    def _scale_search_next(self, phase_attr):
+        setattr(self, phase_attr, 'searching')
+        if phase_attr == '_calib_phase':
+            self._search_next_calibration_point()
+        else:
+            self._search_next_point('searching')
+
+    def _axis_scale_sign(self, axis):
+        if self._search_index > 0:
+            prev = self._search_points[self._search_index - 1]
+            curr = self._search_points[self._search_index]
+            d = curr[axis] - prev[axis]
+            if abs(d) > 1e-6:
+                return 1.0 if d > 0 else -1.0
+        return 1.0
+
+    def _retry_scale_opposite(self, axis, reason):
+        axis_name = 'X' if axis == 0 else 'Y'
+        self._scale_reversed = True
+        if axis == 0:
+            self._auto_scale_dx = -self._auto_scale_dx
+        else:
+            self._auto_scale_dy = -self._auto_scale_dy
+        target_x = self._auto_first_xy[0] + (
+            self._auto_scale_dx if axis == 0 else 0.0)
+        target_y = self._auto_first_xy[1] + (
+            self._auto_scale_dy if axis == 1 else 0.0)
         self.gcmd.respond_info(
-            f"Scale: X{self._calib_mpp_x:.4f} Y{self._calib_mpp_y:.4f} mm/pixel")
-        self._calib_centering(position_data)
+            f"{reason} on scale {axis_name} move, trying opposite direction")
+        self._with_slow_speed(
+            lambda: self.pm.moveAbsolute(X=target_x, Y=target_y))
+        self._schedule_detect()
+
+    def _process_scale_result(self, position_data, phase_attr, finish_cb):
+        axis = getattr(self, '_scale_axis', 0)
+        axis_name = 'X' if axis == 0 else 'Y'
+        if position_data is None:
+            if not getattr(self, '_scale_reversed', False):
+                self._retry_scale_opposite(axis, "Nozzle lost")
+                return
+            self.gcmd.respond_info(
+                f"Nozzle not found on scale {axis_name} in both directions, continuing search")
+            self._scale_search_next(phase_attr)
+            return
+
+        second_xy = self.pm.get_gcode_position()[:2]
+        d_space = (second_xy[0] - self._auto_first_xy[0] if axis == 0
+                   else second_xy[1] - self._auto_first_xy[1])
+        if abs(d_space) <= 1e-4:
+            if not getattr(self, '_scale_reversed', False):
+                self._retry_scale_opposite(axis, "Axis limit reached")
+                return
+            self.gcmd.respond_info(
+                f"Scale {axis_name} move blocked in both directions, continuing search")
+            self._scale_search_next(phase_attr)
+            return
+
+        d_pixel = (position_data[0] - self._auto_first_uv[0] if axis == 0
+                   else position_data[1] - self._auto_first_uv[1])
+        signed_mpp = d_space / d_pixel if abs(d_pixel) >= 2 else None
+        if signed_mpp is None or abs(signed_mpp) < 0.001:
+            if not getattr(self, '_scale_reversed', False):
+                self._retry_scale_opposite(axis, "Invalid scale displacement")
+                return
+            self.gcmd.respond_info(
+                "Scale displacement too small or invalid in both directions, continuing search")
+            self._scale_search_next(phase_attr)
+            return
+
+        if not getattr(self, '_scale_first_done', False):
+            self._scale_first_done = True
+            self._scale_first_mpp = signed_mpp
+            next_axis = 1 - axis
+            base_step = min(self.search_step, 1.0)
+            frame_dim = FRAME_HEIGHT if next_axis == 1 else FRAME_WIDTH
+            margin_px = max(
+                min(self._auto_first_uv[next_axis],
+                    frame_dim - self._auto_first_uv[next_axis]),
+                0.0)
+            min_step = max(10.0 * abs(signed_mpp), 0.1)
+            safe_step = min(
+                base_step, max(0.4 * margin_px * abs(signed_mpp), min_step))
+            step = safe_step * self._axis_scale_sign(next_axis)
+            self._scale_axis = next_axis
+            self._scale_reversed = False
+            self._auto_scale_dx = step if next_axis == 0 else 0.0
+            self._auto_scale_dy = step if next_axis == 1 else 0.0
+            target_x = self._auto_first_xy[0] + self._auto_scale_dx
+            target_y = self._auto_first_xy[1] + self._auto_scale_dy
+            self.gcmd.respond_info(
+                f"Scale {axis_name}: {signed_mpp:.4f} mm/pixel; measuring "
+                f"{'Y' if next_axis == 1 else 'X'} with step {step:.3f}")
+            self._with_slow_speed(
+                lambda: self.pm.moveAbsolute(X=target_x, Y=target_y))
+            self._schedule_detect()
+            return
+
+        if axis == 1:
+            mpp_x, mpp_y = self._scale_first_mpp, signed_mpp
+        else:
+            mpp_x, mpp_y = signed_mpp, self._scale_first_mpp
+        finish_cb(mpp_x, mpp_y, position_data)
+
+    def _calib_scaling(self, position_data):
+        def finish(mpp_x, mpp_y, uv):
+            self._calib_mpp_x, self._calib_mpp_y = mpp_x, mpp_y
+            self._calib_center_retries = 0
+            self._prev_dx_pixel = None
+            self._prev_dy_pixel = None
+            self._calib_phase = 'centering'
+            self.gcmd.respond_info(
+                f"Scale: X{mpp_x:.4f} Y{mpp_y:.4f} mm/pixel")
+            self._calib_centering(uv)
+        self._process_scale_result(position_data, '_calib_phase', finish)
 
     def _calib_centering(self, nozzle_uv):
         def on_centered(uv):
@@ -573,26 +682,6 @@ class Ktamv:
             self._auto_scale_dx = 0.0
             self._auto_scale_dy = scale_step if last_dy >= 0 else -scale_step
 
-    def _calc_signed_mpp(self, position_data):
-        second_xy = self.pm.get_gcode_position()[:2]
-        dx_space = second_xy[0] - self._auto_first_xy[0]
-        dy_space = second_xy[1] - self._auto_first_xy[1]
-        dx_pixel = position_data[0] - self._auto_first_uv[0]
-        dy_pixel = position_data[1] - self._auto_first_uv[1]
-        if abs(self._auto_scale_dx) > 0 and abs(dx_pixel) >= 1:
-            signed_mpp = dx_space / dx_pixel
-        elif abs(self._auto_scale_dy) > 0 and abs(dy_pixel) >= 1:
-            signed_mpp = dy_space / dy_pixel
-        else:
-            return None
-        if abs(signed_mpp) < 0.001:
-            return None
-        mpp_abs = abs(signed_mpp)
-        if abs(self._auto_scale_dx) > 0:
-            return (signed_mpp, mpp_abs)
-        else:
-            return (mpp_abs, signed_mpp)
-
     def _do_centering_step(self, nozzle_uv, mpp_x_attr, mpp_y_attr,
                            prev_dx_attr, prev_dy_attr, max_iters,
                            iter_attr, on_centered, threshold=5):
@@ -664,21 +753,16 @@ class Ktamv:
             self._search_next_point('searching')
 
     def _auto_center_scaling(self, position_data):
-        if position_data is None:
-            self._handle_operation_failure(
-                "Nozzle lost after scaling move, cannot calculate center offset")
-            return
-        mpp = self._calc_signed_mpp(position_data)
-        if mpp is None:
-            self._handle_operation_failure(
-                "Pixel displacement too small, cannot calculate scale")
-            return
-        self._auto_mpp_x, self._auto_mpp_y = mpp
-        self._auto_phase = 'centering'
-        self.operation_retries = 0
-        self.gcmd.respond_info(
-            f"Scale: X{self._auto_mpp_x:.4f} Y{self._auto_mpp_y:.4f} mm/pixel")
-        self._auto_center_iterate(position_data)
+        def finish(mpp_x, mpp_y, uv):
+            self._auto_mpp_x, self._auto_mpp_y = mpp_x, mpp_y
+            self._auto_phase = 'centering'
+            self.operation_retries = 0
+            self._auto_prev_dx_pixel = None
+            self._auto_prev_dy_pixel = None
+            self.gcmd.respond_info(
+                f"Scale: X{mpp_x:.4f} Y{mpp_y:.4f} mm/pixel")
+            self._auto_center_iterate(uv)
+        self._process_scale_result(position_data, '_auto_phase', finish)
 
     def _auto_center_iterate(self, nozzle_uv):
         def on_centered(uv):
