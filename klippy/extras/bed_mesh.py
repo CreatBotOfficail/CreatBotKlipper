@@ -26,6 +26,36 @@ def within(coord, min_c, max_c, tol=0.0):
     return (max_c[0] + tol) >= coord[0] >= (min_c[0] - tol) and \
         (max_c[1] + tol) >= coord[1] >= (min_c[1] - tol)
 
+def adaptive_dual_x_bounds(printer, x_min, x_max):
+    """Expand adaptive X bounds to cover both heads in COPY/MIRROR."""
+    dual_carriage = printer.lookup_object('dual_carriage', None)
+    mode_macro = printer.lookup_object('gcode_macro _SET_DUAL_MODE', None)
+    user_macro = printer.lookup_object(
+        'gcode_macro _USER_POS_CONSTANT', None)
+    if dual_carriage is None or mode_macro is None or user_macro is None:
+        return x_min, x_max, None, None, None
+    mode_vars = getattr(mode_macro, 'variables', {})
+    mode = str(mode_vars.get('dual_mode', 'primary')).strip().lower()
+    if mode not in ('copy', 'mirror'):
+        return x_min, x_max, None, None, None
+    user_vars = getattr(user_macro, 'variables', {})
+    if mode == 'copy':
+        pos = user_vars.get('copy_ready_pos')
+        if pos is None:
+            return x_min, x_max, None, None, None
+        offset = float(pos)
+        right_min = x_min + offset
+        right_max = x_max + offset
+    else:
+        pos = user_vars.get('x1_park_pos')
+        if pos is None:
+            return x_min, x_max, None, None, None
+        offset = float(pos)
+        right_min = offset - x_max
+        right_max = offset - x_min
+    return min(x_min, right_min), max(x_max, right_max), mode, \
+        right_min, right_max
+
 # Constrain value between min and max
 def constrain(val, min_val, max_val):
     return min(max_val, max(min_val, val))
@@ -134,6 +164,7 @@ class BedMesh:
     def handle_connect(self):
         self.toolhead = self.printer.lookup_object('toolhead')
         self.bmc.print_generated_points(logging.info, truncate=True)
+        self.pmgr.initialize()
     def set_mesh(self, mesh):
         if mesh is not None and self.fade_end != self.FADE_DISABLE:
             self.log_fade_complete = True
@@ -481,6 +512,19 @@ class BedMeshCalibrate:
         # Define bounds of adaptive mesh area
         mesh_min = [min(list_of_xs), min(list_of_ys)]
         mesh_max = [max(list_of_xs), max(list_of_ys)]
+        if self.radius is None:
+            left_x_min, left_x_max = mesh_min[0], mesh_max[0]
+            new_x_min, new_x_max, dual_mode, right_x_min, right_x_max = \
+                adaptive_dual_x_bounds(
+                    self.printer, left_x_min, left_x_max)
+            if dual_mode is not None:
+                gcmd.respond_info(
+                    "Adaptive mesh %s: left X %.2f..%.2f, right X %.2f..%.2f,"
+                    " combined X %.2f..%.2f (Y unchanged)"
+                    % (dual_mode, left_x_min, left_x_max,
+                       right_x_min, right_x_max, new_x_min, new_x_max))
+                mesh_min[0] = new_x_min
+                mesh_max[0] = new_x_max
         adjusted_mesh_min = [x - margin for x in mesh_min]
         adjusted_mesh_max = [x + margin for x in mesh_max]
 
@@ -1778,6 +1822,10 @@ class ProfileManager:
             desc=self.cmd_BED_MESH_PROFILE_help)
     def get_profiles(self):
         return self.profiles
+    def initialize(self):
+        self._check_incompatible_profiles()
+        if "default" in self.profiles:
+            self.load_profile("default")
     def _check_incompatible_profiles(self):
         if self.incompatible_profiles:
             configfile = self.printer.lookup_object('configfile')
